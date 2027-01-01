@@ -699,8 +699,46 @@ _V_VALUE_DATA = bytes(
 )
 
 
+# Self-relative security descriptor with the local system account as owner and
+# the administrators alias as group.
+_SECURITY_DESCRIPTOR_DATA = b"".join(
+    [
+        b"\x01\x00\x00\x80",
+        (20).to_bytes(4, "little"),
+        (32).to_bytes(4, "little"),
+        bytes(8),
+        b"\x01\x01\x00\x00\x00\x00\x00\x05\x12\x00\x00\x00",
+        b"\x01\x02\x00\x00\x00\x00\x00\x05\x20\x00\x00\x00\x20\x02\x00\x00",
+    ]
+)
+
+
+_C_VALUE_DATA = b"".join(
+    [
+        (9).to_bytes(2, "little"),
+        bytes(6),
+        len(_SECURITY_DESCRIPTOR_DATA).to_bytes(4, "little"),
+        bytes(4),
+        _SECURITY_DESCRIPTOR_DATA,
+    ]
+)
+
+
 class SecurityAccountManagerDataParserTest(test_lib.BaseTestCase):
     """Tests for the Security Account Manager (SAM) data parser."""
+
+    def _CreateDebugParser(self):
+        """Creates a parser with debug output.
+
+        Returns:
+          tuple[SecurityAccountManagerDataParser, TestOutputWriter]: parser and
+              output writer.
+        """
+        output_writer = test_lib.TestOutputWriter()
+        data_parser = sam.SecurityAccountManagerDataParser(
+            debug=True, output_writer=output_writer
+        )
+        return data_parser, output_writer
 
     def testParseFValue(self):
         """Tests the ParseFValue function."""
@@ -744,6 +782,97 @@ class SecurityAccountManagerDataParserTest(test_lib.BaseTestCase):
         # TODO: add bogus data tests.
 
     # TODO: add more tests.
+
+    def testParseCValue(self):
+        """Tests the ParseCValue function."""
+        data_parser, output_writer = self._CreateDebugParser()
+
+        data_parser.ParseCValue(_C_VALUE_DATA)
+
+        output = "".join(output_writer.output)
+        self.assertRegex(output, "Format version\\t+: 9\n")
+        self.assertIn(
+            "Security descriptor:\n\tOwner: S-1-5-18\n\tGroup: S-1-5-32-544\n",
+            output,
+        )
+
+        with self.assertRaisesRegex(errors.ParseError, "Unable to parse C value"):
+            data_parser.ParseCValue(_C_VALUE_DATA[:20])
+
+    def testParseFValueDebug(self):
+        """Tests the ParseFValue function with debug output."""
+        data_parser, output_writer = self._CreateDebugParser()
+        value_data = test_lib.CreateFValueData(
+            last_login_time=116444736000000000,
+            user_account_control_flags=0x00200201,
+        )
+
+        data_parser.ParseFValue(value_data, sam.UserAccount())
+
+        output = "".join(output_writer.output)
+        self.assertRegex(output, "Relative identifier \\(RID\\)\\t+: 1001\n")
+        self.assertRegex(output, "Last login time\\t+: 1970-01-01 00:00:00")
+        self.assertIn(
+            "\tUSER_ACCOUNT_DISABLED (0x00000001)\n"
+            "\tUSER_DONT_EXPIRE_PASSWORD (0x00000200)\n"
+            "\tUSER_USE_AES_KEYS (0x00200000)\n",
+            output,
+        )
+
+    def testParseVValueDebug(self):
+        """Tests the ParseVValue function with debug output."""
+        data_parser, output_writer = self._CreateDebugParser()
+        value_data = test_lib.CreateVValueData(
+            ["user", "Full Name", "A comment", "A user comment"],
+            security_descriptor=_SECURITY_DESCRIPTOR_DATA,
+        )
+        user_account = sam.UserAccount()
+
+        data_parser.ParseVValue(value_data, user_account)
+
+        self.assertEqual(user_account.username, "user")
+        self.assertEqual(user_account.full_name, "Full Name")
+        self.assertEqual(user_account.comment, "A comment")
+        self.assertEqual(user_account.user_comment, "A user comment")
+
+        output = "".join(output_writer.output)
+        self.assertEqual(output.count("User information descriptor: "), 17)
+        self.assertIn("Security descriptor:\n\tOwner: S-1-5-18\n", output)
+        for description, value in (
+            ("Username", "user"),
+            ("Full name", "Full Name"),
+            ("Comment", "A comment"),
+            ("User comment", "A user comment"),
+        ):
+            self.assertRegex(output, f"{description:s}\\t+: {value:s}\n")
+
+    def testFormatUserAccountControlFlags(self):
+        """Tests the _FormatUserAccountControlFlags function."""
+        # pylint: disable=protected-access
+        data_parser = sam.SecurityAccountManagerDataParser()
+
+        self.assertEqual(data_parser._FormatUserAccountControlFlags(0), "")
+
+    def testFormatSecurityDescriptorWithoutOwnerAndGroup(self):
+        """Tests the _FormatSecurityDescriptor function without owner and group."""
+        # pylint: disable=protected-access
+        data_parser = sam.SecurityAccountManagerDataParser()
+
+        string = data_parser._FormatSecurityDescriptor(b"\x01\x00\x00\x80" + bytes(16))
+        self.assertEqual(string, "")
+
+    def testParseFiletime(self):
+        """Tests the _ParseFiletime function."""
+        # pylint: disable=protected-access
+        data_parser = sam.SecurityAccountManagerDataParser()
+
+        self.assertEqual(data_parser._ParseFiletime(0).string, "Not set")
+        self.assertEqual(data_parser._ParseFiletime(0x7FFFFFFFFFFFFFFF).string, "Never")
+
+        date_time = data_parser._ParseFiletime(116444736000000000)
+        self.assertEqual(
+            date_time.CopyToDateTimeString(), "1970-01-01 00:00:00.0000000"
+        )
 
 
 class SecurityAccountManagerCollectorTest(test_lib.BaseTestCase):
@@ -820,6 +949,47 @@ class SecurityAccountManagerCollectorTest(test_lib.BaseTestCase):
         test_output_writer.Close()
 
         self.assertEqual(len(collector_object.user_accounts), 0)
+
+    def testCollectWithCValueAndNames(self):
+        """Tests the Collect function with a C value and a Names key."""
+        registry = self._CreateTestRegistry()
+        main_key = registry.GetKeyByPath("HKEY_LOCAL_MACHINE\\SAM\\SAM")
+        main_key.AddValue(test_lib.CreateBinaryValue("C", _C_VALUE_DATA))
+        users_key = registry.GetKeyByPath(
+            "HKEY_LOCAL_MACHINE\\SAM\\SAM\\Domains\\Account\\Users"
+        )
+        users_key.AddSubkey("Names", test_lib.CreateRegistryKey("Names"))
+        # An user key without F and V values.
+        users_key.AddSubkey("000001F5", test_lib.CreateRegistryKey("000001F5"))
+
+        output_writer = test_lib.TestOutputWriter()
+        collector_object = sam.SecurityAccountManagerCollector(
+            debug=True, output_writer=output_writer
+        )
+
+        result = collector_object.Collect(registry)
+
+        self.assertTrue(result)
+        self.assertEqual(
+            [account.username for account in collector_object.user_accounts],
+            ["Administrator", None],
+        )
+        self.assertRegex("".join(output_writer.output), "Format version\\t+: 9\n")
+
+    def testCollectWithoutUsersKey(self):
+        """Tests the Collect function without an Users key."""
+        registry = test_lib.CreateRegistry(
+            (
+                "HKEY_LOCAL_MACHINE\\SAM",
+                [("\\", test_lib.CreateRegistryKey("SAM"))],
+            )
+        )
+        collector_object = sam.SecurityAccountManagerCollector()
+
+        result = collector_object.Collect(registry)
+
+        self.assertFalse(result)
+        self.assertEqual(collector_object.user_accounts, [])
 
 
 if __name__ == "__main__":

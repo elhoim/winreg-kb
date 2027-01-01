@@ -67,6 +67,43 @@ class EnvironmentVariablesCollectorTest(shared_test_lib.BaseTestCase):
         test_results = list(collector_object.Collect(registry))
         self.assertEqual(len(test_results), 0)
 
+    def testCollectWithMappings(self):
+        """Tests the Collect function with values mapped to variables."""
+        keys = [
+            (
+                parent_key_path,
+                shared_test_lib.CreateRegistryKey(
+                    name,
+                    values=[shared_test_lib.CreateStringValue(value_name, value_name)],
+                ),
+            )
+            for parent_key_path, name, value_name in (
+                ("\\Microsoft\\Windows NT\\CurrentVersion", "ProfileList", "Public"),
+                ("\\Microsoft\\Windows", "CurrentVersion", "ProgramFilesDir"),
+            )
+        ]
+        registry = shared_test_lib.CreateRegistry(
+            ("HKEY_LOCAL_MACHINE\\Software", keys)
+        )
+        current_version_key = registry.GetKeyByPath(
+            "HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion"
+        )
+        current_version_key.AddValue(
+            shared_test_lib.CreateStringValue("SystemRoot", "C:\\Windows")
+        )
+        collector_object = environment_variables.EnvironmentVariablesCollector()
+
+        variables = list(collector_object.Collect(registry))
+
+        self.assertEqual(
+            [(variable.name, variable.value) for variable in variables],
+            [
+                ("%Public%", "Public"),
+                ("%ProgramFiles%", "ProgramFilesDir"),
+                ("%SystemRoot%", "C:\\Windows"),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

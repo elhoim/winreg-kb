@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests for the Application Compatibility Cache collector."""
 
+import re
 import unittest
 
 from dfwinreg import definitions as dfwinreg_definitions
@@ -8,6 +9,7 @@ from dfwinreg import fake as dfwinreg_fake
 from dfwinreg import registry as dfwinreg_registry
 
 from winregrc import appcompatcache
+from winregrc import errors
 from winregrc import output_writers
 
 from tests import test_lib
@@ -2307,10 +2309,148 @@ class TestOutputWriter(output_writers.StdoutOutputWriter):
         self.cached_entries.append(cached_entry)
 
 
+def _Pack(*members):
+    """Packs little-endian integers and byte strings.
+
+    Args:
+      members (tuple[bytes|tuple[int, int]]): byte strings or pairs of an integer
+          value and size.
+
+    Returns:
+      bytes: data.
+    """
+    return b"".join(
+        (
+            member
+            if isinstance(member, bytes)
+            else member[0].to_bytes(member[1], "little")
+        )
+        for member in members
+    )
+
+
+# FILETIME timestamp of 1970-01-01 00:00:00.
+_FILETIME = 116444736000000000
+
+
+_PATH = "C:\\a.exe"
+
+
+_PATH_DATA = _PATH.encode("utf-16-le")
+
+
+def _CreateCacheData2003Variant(format_type, is_64bit, number_of_entries=1, data=b""):
+    """Creates Windows 2003, Vista or 7 AppCompatCache data.
+
+    Args:
+      format_type (str): "2003", "vista" or "7".
+      is_64bit (bool): True if the entries are 64-bit.
+      number_of_entries (Optional[int]): number of cached entries.
+      data (Optional[bytes]): Windows 7 cached entry data.
+
+    Returns:
+      tuple[bytes, int]: value data and offset of the first cached entry.
+    """
+    if format_type == "7":
+        header = _Pack((0xBADC0FEE, 4), (number_of_entries, 4), bytes(120))
+        entry_size = 48 if is_64bit else 32
+    else:
+        header = _Pack((0xBADC0FFE, 4), (number_of_entries, 4))
+        entry_size = 32 if is_64bit else 24
+
+    path_offset = len(header) + (entry_size * number_of_entries)
+    data_offset = path_offset + len(_PATH_DATA) + 2
+
+    members = [(len(_PATH_DATA), 2), (len(_PATH_DATA) + 2, 2)]
+    if is_64bit:
+        members.extend([(0, 4), (path_offset, 8)])
+    else:
+        members.append((path_offset, 4))
+
+    members.append((_FILETIME, 8))
+
+    if format_type == "2003":
+        members.append((4096, 8))
+    else:
+        members.extend([(0x02, 4), (0x03, 4)])
+
+    if format_type == "7":
+        size = 8 if is_64bit else 4
+        members.extend([(len(data), size), (data_offset, size)])
+
+    entry = _Pack(*members)
+    value_data = _Pack(header, entry * number_of_entries, _PATH_DATA, bytes(2), data)
+    return value_data, len(header)
+
+
+def _CreateCachedEntry8(signature, format_type, data=b""):
+    """Creates a Windows 8.0, 8.1 or 10 AppCompatCache cached entry.
+
+    Args:
+      signature (bytes): signature of the cached entry.
+      format_type (str): "8.0", "8.1" or "10".
+      data (Optional[bytes]): cached entry data.
+
+    Returns:
+      bytes: cached entry data.
+    """
+    members = [(len(_PATH_DATA), 2), _PATH_DATA]
+    if format_type != "10":
+        members.extend([(0x02, 4), (0x03, 4)])
+    if format_type == "8.1":
+        members.append((0, 2))
+
+    members.extend([(_FILETIME, 8), (len(data), 4), data])
+    body = _Pack(*members)
+    return _Pack(signature, (0, 4), (len(body), 4), body)
+
+
+class TestParserWithoutDataTypeMap(appcompatcache.AppCompatCacheDataParser):
+    """Parser that cannot determine the cached entry data type map."""
+
+    def _GetCachedEntryDataTypeMap(self, format_type, value_data, cached_entry_offset):
+        """Determines the cached entry data type map.
+
+        Args:
+          format_type (int): format type.
+          value_data (bytes): value data.
+          cached_entry_offset (int): offset of the first cached entry data
+              relative to the start of the value data.
+
+        Returns:
+          dtfabric.DataTypeMap: None since the data type map is not defined.
+        """
+        return None
+
+
 class AppCompatCacheDataParserTest(test_lib.BaseTestCase):
     """Tests for the Application Compatibility Cache data parser."""
 
     # pylint: disable=protected-access
+
+    def _CreateDebugParser(self):
+        """Creates a parser with debug output.
+
+        Returns:
+          tuple[AppCompatCacheDataParser, TestOutputWriter]: parser and output
+              writer.
+        """
+        output_writer = test_lib.TestOutputWriter()
+        parser = appcompatcache.AppCompatCacheDataParser(
+            debug=True, output_writer=output_writer
+        )
+        return parser, output_writer
+
+    def _CheckValue(self, output, description, value):
+        """Checks that a value is written in the debug output.
+
+        Args:
+          output (str): debug output.
+          description (str): description of the value.
+          value (str): value.
+        """
+        pattern = f"^{re.escape(description):s}\\t+: {re.escape(value):s}$"
+        self.assertRegex(output, re.compile(pattern, re.MULTILINE))
 
     def testCheckSignature(self):
         """Tests the CheckSignature function."""
@@ -2339,8 +2479,6 @@ class AppCompatCacheDataParserTest(test_lib.BaseTestCase):
 
         format_type = parser.CheckSignature(_CACHE_DATA_WINDOWS_10_CREATOR)
         self.assertEqual(format_type, parser._FORMAT_TYPE_10)
-
-        # TODO: add bogus data tests.
 
     def testParseHeader(self):
         """Tests the ParseHeader function."""
@@ -2378,7 +2516,227 @@ class AppCompatCacheDataParserTest(test_lib.BaseTestCase):
         )
         self.assertIsNotNone(header_object)
 
-        # TODO: add bogus data tests.
+    def testCheckSignatureWithUnsupportedData(self):
+        """Tests the CheckSignature function with unsupported data."""
+        parser = appcompatcache.AppCompatCacheDataParser()
+
+        self.assertIsNone(parser.CheckSignature(bytes(8)))
+
+        for value_data in (b"", b"\x01\x02"):
+            with self.assertRaisesRegex(errors.ParseError, "signature"):
+                parser.CheckSignature(value_data)
+
+        # A Windows 8 header that is not followed by a cached entry signature
+        # is reported as Windows 8.
+        value_data = _Pack((0x80, 4), bytes(128))
+        self.assertEqual(parser.CheckSignature(value_data), parser._FORMAT_TYPE_8)
+
+    def testParseCachedEntry2003Variants(self):
+        """Tests the ParseCachedEntry function with 2003, Vista and 7 data."""
+        parser_class = appcompatcache.AppCompatCacheDataParser
+
+        for format_name, format_type, size_32bit, size_64bit in (
+            ("2003", parser_class._FORMAT_TYPE_2003, 24, 32),
+            ("vista", parser_class._FORMAT_TYPE_VISTA, 24, 32),
+            ("7", parser_class._FORMAT_TYPE_7, 32, 48),
+        ):
+            for is_64bit, expected_size in ((False, size_32bit), (True, size_64bit)):
+                data = b"shim" if format_name == "7" else b""
+                value_data, offset = _CreateCacheData2003Variant(
+                    format_name, is_64bit, data=data
+                )
+                parser, output_writer = self._CreateDebugParser()
+
+                cached_entry = parser.ParseCachedEntry(
+                    format_type, value_data, 0, offset
+                )
+
+                self.assertEqual(cached_entry.path, _PATH)
+                self.assertEqual(cached_entry.last_modification_time, _FILETIME)
+
+                if format_name == "2003":
+                    self.assertEqual(cached_entry.file_size, 4096)
+                    self.assertIsNone(cached_entry.insertion_flags)
+                    self.assertIsNone(cached_entry.shim_flags)
+                else:
+                    self.assertIsNone(cached_entry.file_size)
+                    self.assertEqual(cached_entry.insertion_flags, 0x02)
+                    self.assertEqual(cached_entry.shim_flags, 0x03)
+
+                self.assertEqual(cached_entry.data, data or None)
+
+                self.assertEqual(cached_entry.cached_entry_size, expected_size)
+
+                output = "".join(output_writer.output)
+                self._CheckValue(output, "Path size", "16")
+                self._CheckValue(output, "Maximum path size", "18")
+                self._CheckValue(output, "Path", _PATH)
+                self.assertIn("Path data:\n", output)
+                if format_name == "2003":
+                    self._CheckValue(output, "File size", "4096")
+                else:
+                    self._CheckValue(output, "Insertion flags", "0x00000002")
+                    self._CheckValue(output, "Shim flags", "0x00000003")
+                if format_name == "7":
+                    self._CheckValue(output, "Data size", "4")
+                    self.assertIn("Data:\n", output)
+
+    def testParseCachedEntry8Variants(self):
+        """Tests the ParseCachedEntry function with Windows 8 and 10 data."""
+        parser_class = appcompatcache.AppCompatCacheDataParser
+
+        for format_name, signature, format_type in (
+            ("8.0", b"00ts", parser_class._FORMAT_TYPE_8),
+            ("8.1", b"10ts", parser_class._FORMAT_TYPE_8),
+            ("10", b"10ts", parser_class._FORMAT_TYPE_10),
+        ):
+            value_data = _CreateCachedEntry8(signature, format_name, data=b"data")
+            parser, output_writer = self._CreateDebugParser()
+
+            cached_entry = parser.ParseCachedEntry(format_type, value_data, 0, 0)
+
+            self.assertEqual(cached_entry.path, _PATH)
+            self.assertEqual(cached_entry.last_modification_time, _FILETIME)
+            self.assertEqual(cached_entry.cached_entry_size, len(value_data))
+            # TODO: compare the data.
+            self.assertEqual(len(cached_entry.data), 4)
+
+            output = "".join(output_writer.output)
+            self._CheckValue(output, "Signature", signature.decode("ascii"))
+            self._CheckValue(output, "Path size", "16")
+            self._CheckValue(output, "Data size", "4")
+
+            if format_name == "10":
+                self.assertIsNone(cached_entry.insertion_flags)
+                self.assertNotIn("Insertion flags", output)
+            else:
+                self.assertEqual(cached_entry.insertion_flags, 0x02)
+                self.assertEqual(cached_entry.shim_flags, 0x03)
+                self._CheckValue(output, "Shim flags", "0x00000003")
+
+    def testParseCachedEntryWindowsXPDebug(self):
+        """Tests the ParseCachedEntry function with Windows XP debug output."""
+        parser, output_writer = self._CreateDebugParser()
+
+        cached_entry = parser.ParseCachedEntry(
+            parser._FORMAT_TYPE_XP, _CACHE_DATA_WINDOWS_XP, 0, 400
+        )
+
+        output = "".join(output_writer.output)
+        self.assertIn("Cached entry: 0 data:\n", output)
+        self._CheckValue(output, "Path", cached_entry.path)
+        self._CheckValue(output, "File size", f"{cached_entry.file_size:d}")
+        self.assertIn("Last update time", output)
+
+    def testParseCachedEntryWithInvalidData(self):
+        """Tests the ParseCachedEntry function with invalid data."""
+        parser = appcompatcache.AppCompatCacheDataParser()
+
+        with self.assertRaisesRegex(errors.ParseError, "Unsupported format type: 1"):
+            parser.ParseCachedEntry(parser._FORMAT_TYPE_2000, bytes(64), 0, 0)
+
+        for path_size, maximum_path_size, expected_error in (
+            (4, 2, "Path size value out of bounds"),
+            (0, 2, "Unsupported path size values"),
+            (2, 2, "Unsupported path size values"),
+        ):
+            value_data = _Pack((path_size, 2), (maximum_path_size, 2), bytes(28))
+            with self.assertRaisesRegex(errors.ParseError, expected_error):
+                parser.ParseCachedEntry(parser._FORMAT_TYPE_2003, value_data, 0, 0)
+
+        with self.assertRaisesRegex(errors.ParseError, "cached entry value"):
+            parser.ParseCachedEntry(parser._FORMAT_TYPE_2003, bytes(4), 0, 0)
+
+        # The common structure fits but the 32-bit cached entry does not.
+        value_data = _Pack((2, 2), (4, 2), (1, 4), bytes(8))
+        with self.assertRaisesRegex(errors.ParseError, "cached entry value"):
+            parser.ParseCachedEntry(parser._FORMAT_TYPE_2003, value_data, 0, 0)
+
+    def testParseCachedEntry8WithInvalidData(self):
+        """Tests the ParseCachedEntry function with invalid Windows 8 data."""
+        parser, output_writer = self._CreateDebugParser()
+
+        with self.assertRaisesRegex(errors.ParseError, "cached entry value"):
+            parser.ParseCachedEntry(parser._FORMAT_TYPE_8, b"10ts", 3, 0)
+
+        self.assertIn("Cached entry: 3 header data:\n", "".join(output_writer.output))
+
+        parser, output_writer = self._CreateDebugParser()
+
+        with self.assertRaisesRegex(errors.ParseError, "Unsupported cache entry"):
+            parser.ParseCachedEntry(parser._FORMAT_TYPE_8, b"XXts" + bytes(8), 4, 0)
+
+        self.assertIn("Cached entry: 4 header data:\n", "".join(output_writer.output))
+
+        # The cached entry body is cut short.
+        value_data = _CreateCachedEntry8(b"10ts", "8.1")[:24]
+        parser = appcompatcache.AppCompatCacheDataParser()
+        with self.assertRaisesRegex(errors.ParseError, "cached entry body"):
+            parser.ParseCachedEntry(parser._FORMAT_TYPE_8, value_data, 0, 0)
+
+    def testParseHeaderDebug(self):
+        """Tests the ParseHeader function with debug output."""
+        parser_class = appcompatcache.AppCompatCacheDataParser
+
+        parser, output_writer = self._CreateDebugParser()
+        value_data = _Pack(
+            (0xDEADBEEF, 4), (2, 4), (2, 4), (7, 4), (0, 4), (1, 4), bytes(376)
+        )
+        header = parser.ParseHeader(parser_class._FORMAT_TYPE_XP, value_data)
+
+        self.assertEqual(header.header_size, 400)
+        self.assertEqual(header.number_of_cached_entries, 2)
+
+        output = "".join(output_writer.output)
+        self._CheckValue(output, "Signature", "0xdeadbeef")
+        self._CheckValue(output, "Number of cached entries", "2")
+        self._CheckValue(output, "Unknown1", "0x00000007")
+        # Note that the first LRU entry is not written on a new line.
+        self.assertIn("LRU entry: 0\t\t\t\t\t\t\t\t: 0 (offset: 0x00000190)\n", output)
+        self._CheckValue(output, "LRU entry: 1", "1 (offset: 0x000003b8)")
+        self.assertIn("Unknown data:\n", output)
+
+        parser, output_writer = self._CreateDebugParser()
+        value_data = _Pack((0x80, 4), (5, 4), bytes(120))
+        header = parser.ParseHeader(parser_class._FORMAT_TYPE_8, value_data)
+
+        self.assertEqual(header.header_size, 128)
+        self.assertIsNone(header.number_of_cached_entries)
+        self._CheckValue("".join(output_writer.output), "Unknown1", "0x00000005")
+
+        parser, output_writer = self._CreateDebugParser()
+        value_data = _Pack((0x34, 4), bytes(32), (3, 4), bytes(12))
+        header = parser.ParseHeader(parser_class._FORMAT_TYPE_10, value_data)
+
+        self.assertEqual(header.header_size, 52)
+        self.assertEqual(header.number_of_cached_entries, 3)
+        self._CheckValue("".join(output_writer.output), "Header size", "52")
+
+    def testParseHeaderWithInvalidData(self):
+        """Tests the ParseHeader function with invalid data."""
+        parser = appcompatcache.AppCompatCacheDataParser()
+
+        with self.assertRaisesRegex(errors.ParseError, "Unsupported format type: 1"):
+            parser.ParseHeader(parser._FORMAT_TYPE_2000, bytes(64))
+
+        with self.assertRaisesRegex(errors.ParseError, "header value"):
+            parser.ParseHeader(parser._FORMAT_TYPE_7, bytes(16))
+
+    def testParseCachedEntryWithoutDataTypeMap(self):
+        """Tests the ParseCachedEntry function without a data type map."""
+        parser = TestParserWithoutDataTypeMap()
+
+        with self.assertRaisesRegex(errors.ParseError, "cached entry data type"):
+            parser.ParseCachedEntry(parser._FORMAT_TYPE_XP, bytes(552), 0, 0)
+
+    def testParseHeaderWithLRUEntryError(self):
+        """Tests the ParseHeader function where mapping a LRU entry fails."""
+        parser = appcompatcache.AppCompatCacheDataParser()
+        parser._data_type_maps["uint32le"] = test_lib.ErrorDataTypeMap()
+        value_data = _Pack((0xDEADBEEF, 4), (0, 4), (1, 4), bytes(388))
+
+        with self.assertRaisesRegex(errors.ParseError, "LRU entry value"):
+            parser.ParseHeader(parser._FORMAT_TYPE_XP, value_data)
 
 
 class AppCompatCacheCollectorTest(test_lib.BaseTestCase):
@@ -2423,6 +2781,29 @@ class AppCompatCacheCollectorTest(test_lib.BaseTestCase):
         registry.MapFile(key_path_prefix, registry_file)
         return registry
 
+    def _CreateRegistryWithCaches(self, values):
+        """Creates a Windows Registry with AppCompatCache values.
+
+        Args:
+          values (list[tuple[str, bytes]]): key path relative to the SYSTEM root
+              key and value data, where None represents a key without the value.
+
+        Returns:
+          dfwinreg.WinRegistry: Windows Registry.
+        """
+        keys = []
+        for key_path, value_data in values:
+            parent_key_path, _, name = key_path.rpartition("\\")
+            registry_values = []
+            if value_data is not None:
+                registry_values.append(
+                    test_lib.CreateBinaryValue("AppCompatCache", value_data)
+                )
+            registry_key = test_lib.CreateRegistryKey(name, values=registry_values)
+            keys.append((parent_key_path, registry_key))
+
+        return test_lib.CreateRegistry(("HKEY_LOCAL_MACHINE\\System", keys))
+
     def testCollect(self):
         """Tests the Collect function."""
         registry = self._CreateTestRegistry()
@@ -2454,6 +2835,128 @@ class AppCompatCacheCollectorTest(test_lib.BaseTestCase):
         test_output_writer.Close()
 
         self.assertEqual(len(collector_object.cached_entries), 0)
+
+    def testCollectCurrentControlSet(self):
+        """Tests the Collect function on the current control set."""
+        value_data, _ = _CreateCacheData2003Variant("2003", False, 2)
+        registry = self._CreateRegistryWithCaches(
+            [
+                (
+                    "\\CurrentControlSet\\Control\\Session Manager\\"
+                    "AppCompatibility",
+                    _CACHE_DATA_WINDOWS_XP,
+                ),
+                (
+                    (
+                        "\\CurrentControlSet\\Control\\Session Manager\\"
+                        "AppCompatCache"
+                    ),
+                    value_data,
+                ),
+            ]
+        )
+        collector_object = appcompatcache.AppCompatCacheCollector()
+
+        result = collector_object.Collect(registry)
+
+        self.assertTrue(result)
+        paths = [entry.path for entry in collector_object.cached_entries]
+        self.assertEqual(len(paths), 3)
+        self.assertEqual(paths[1:], [_PATH, _PATH])
+
+    def testCollectAllControlSets(self):
+        """Tests the Collect function on all control sets."""
+        value_data, _ = _CreateCacheData2003Variant("2003", False)
+        registry = self._CreateRegistryWithCaches(
+            [
+                (
+                    "\\ControlSet001\\Control\\Session Manager\\AppCompatCache",
+                    value_data,
+                ),
+                (
+                    "\\ControlSet002\\Control\\Session Manager\\AppCompatCache",
+                    value_data,
+                ),
+                # Not a control set.
+                (
+                    "\\Other\\Control\\Session Manager\\AppCompatCache",
+                    value_data,
+                ),
+            ]
+        )
+        collector_object = appcompatcache.AppCompatCacheCollector()
+
+        result = collector_object.Collect(registry, all_control_sets=True)
+
+        self.assertTrue(result)
+        self.assertEqual(len(collector_object.cached_entries), 2)
+
+        collector_object = appcompatcache.AppCompatCacheCollector()
+        result = collector_object.Collect(
+            test_lib.CreateRegistry(), all_control_sets=True
+        )
+        self.assertFalse(result)
+
+    def testCollectWithoutEntries(self):
+        """Tests the Collect function with caches without entries."""
+        key_path = "\\CurrentControlSet\\Control\\Session Manager\\AppCompatCache"
+
+        # A Windows 7 cache that only consists of a header.
+        header_only_data = _Pack((0xBADC0FEE, 4), (0, 4), bytes(120))
+
+        for value_data, expected_warning in (
+            (None, "Missing AppCompatCache value"),
+            (bytes(16), "Unsupported signature"),
+            (header_only_data, None),
+        ):
+            registry = self._CreateRegistryWithCaches([(key_path, value_data)])
+            collector_object = appcompatcache.AppCompatCacheCollector()
+
+            if expected_warning:
+                with self.assertLogs(level="WARNING") as log_context:
+                    result = collector_object.Collect(registry)
+                self.assertIn(expected_warning, log_context.output[0])
+            else:
+                result = collector_object.Collect(registry)
+
+            self.assertTrue(result)
+            self.assertEqual(collector_object.cached_entries, [])
+
+    def testCollectWithoutNumberOfEntries(self):
+        """Tests the Collect function where the number of entries is not set."""
+        value_data, _ = _CreateCacheData2003Variant("2003", False)
+        # Without a number of cached entries the data is parsed to the end.
+        value_data = _Pack(value_data[:4], (0, 4), value_data[8:32])
+        registry = self._CreateRegistryWithCaches(
+            [
+                (
+                    (
+                        "\\CurrentControlSet\\Control\\Session Manager\\"
+                        "AppCompatCache"
+                    ),
+                    value_data,
+                )
+            ]
+        )
+        output_writer = test_lib.TestOutputWriter()
+        collector_object = appcompatcache.AppCompatCacheCollector(
+            debug=True, output_writer=output_writer
+        )
+
+        result = collector_object.Collect(registry)
+
+        self.assertTrue(result)
+        self.assertEqual(len(collector_object.cached_entries), 1)
+        self.assertIn("Value data:\n", "".join(output_writer.output))
+
+    def testCollectWithRegistryErrors(self):
+        """Tests the Collect function with failing key look ups."""
+        collector_object = appcompatcache.AppCompatCacheCollector()
+
+        result = collector_object.Collect(test_lib.ErrorRegistry())
+
+        self.assertFalse(result)
+        self.assertEqual(collector_object.cached_entries, [])
 
 
 if __name__ == "__main__":

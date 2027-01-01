@@ -115,6 +115,15 @@ class WindowsRegistryKeyCollectorTest(shared_test_lib.BaseTestCase):
         )
         self.assertEqual(value, 3)
 
+    def testGetValueDataFromKeyWithoutValue(self):
+        """Tests the _GetValueDataFromKey function without a key or value."""
+        collector = interface.WindowsRegistryKeyCollector()
+
+        registry_key = dfwinreg_fake.FakeWinRegistryKey("TestKey")
+
+        self.assertIsNone(collector._GetValueDataFromKey(None, "TestValue"))
+        self.assertIsNone(collector._GetValueDataFromKey(registry_key, "Bogus"))
+
 
 if __name__ == "__main__":
     unittest.main()

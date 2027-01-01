@@ -107,6 +107,20 @@ class TypeLibraryCollectorTest(test_lib.BaseTestCase):
         registry.MapFile(key_path_prefix, registry_file)
         return registry
 
+    def _CreatePlatformKey(self, name, filename):
+        """Creates a platform key.
+
+        Args:
+          name (str): name of the platform.
+          filename (str): filename of the type library.
+
+        Returns:
+          dfwinreg.FakeWinRegistryKey: Windows Registry key.
+        """
+        return test_lib.CreateRegistryKey(
+            name, values=[test_lib.CreateStringValue("", filename)]
+        )
+
     def testCollect(self):
         """Tests the Collect function."""
         registry = self._CreateTestRegistry()
@@ -142,6 +156,64 @@ class TypeLibraryCollectorTest(test_lib.BaseTestCase):
         self.assertFalse(result)
 
         self.assertEqual(len(collector_object.type_libraries), 0)
+
+    def testCollectWithOtherSubkeys(self):
+        """Tests the Collect function with other language and platform keys."""
+        version_keys = [
+            test_lib.CreateRegistryKey(
+                "1.0",
+                subkeys=[
+                    test_lib.CreateRegistryKey("FLAGS"),
+                    # Neither language 0 or 409 nor platform win32.
+                    test_lib.CreateRegistryKey(
+                        "407", subkeys=[self._CreatePlatformKey("win64", "64.tlb")]
+                    ),
+                ],
+            ),
+            test_lib.CreateRegistryKey(
+                "2.0",
+                subkeys=[
+                    test_lib.CreateRegistryKey(
+                        "409",
+                        subkeys=[
+                            self._CreatePlatformKey("win16", "16.tlb"),
+                            self._CreatePlatformKey("win32", "32.tlb"),
+                        ],
+                    )
+                ],
+            ),
+            test_lib.CreateRegistryKey("3.0"),
+        ]
+        type_library_key = test_lib.CreateRegistryKey(
+            "{ABC}",
+            subkeys=[
+                test_lib.CreateRegistryKey("FLAGS"),
+                test_lib.CreateRegistryKey("HELPDIR"),
+                *version_keys,
+            ],
+        )
+        registry = test_lib.CreateRegistry(
+            (
+                "HKEY_LOCAL_MACHINE\\Software",
+                [("\\Classes\\TypeLib", type_library_key)],
+            )
+        )
+        collector_object = type_libraries.TypeLibrariesCollector()
+
+        result = collector_object.Collect(registry)
+
+        self.assertTrue(result)
+        self.assertEqual(
+            [
+                (item.identifier, item.version, item.typelib_filename)
+                for item in collector_object.type_libraries
+            ],
+            [
+                ("{abc}", "1.0", "64.tlb"),
+                ("{abc}", "2.0", "32.tlb"),
+                ("{abc}", "3.0", None),
+            ],
+        )
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Tests for the domain cached credentials collector."""
 
+import contextlib
+import io
 import unittest
 
 from dfwinreg import definitions as dfwinreg_definitions
@@ -8,6 +10,7 @@ from dfwinreg import fake as dfwinreg_fake
 from dfwinreg import registry as dfwinreg_registry
 
 from winregrc import cached_credentials
+from winregrc import hexdump
 from winregrc import output_writers
 
 from tests import test_lib
@@ -34,6 +37,83 @@ class TestOutputWriter(output_writers.StdoutOutputWriter):
               Cache cached entry.
         """
         self.cached_entries.append(cached_entry)
+
+
+class TestCollectorWithKeys(cached_credentials.CachedCredentialsKeyCollector):
+    """Collector with predefined keys."""
+
+    def __init__(self, boot_key, lsa_key, nl_key):
+        """Initializes a collector.
+
+        Args:
+          boot_key (bytes): boot key or None if not available.
+          lsa_key (bytes): LSA key or None if not available.
+          nl_key (bytes): NL key or None if not available.
+        """
+        super().__init__()
+        self._boot_key = boot_key
+        self._lsa_key = lsa_key
+        self._nl_key = nl_key
+
+    def _GetBootKey(self, registry):
+        """Retrieves the boot key.
+
+        Args:
+          registry (dfwinreg.WinRegistry): Windows Registry.
+
+        Returns:
+          bytes: boot key or None if not available.
+        """
+        return self._boot_key
+
+    def _GetLSAKey(self, registry, boot_key):
+        """Retrieves the LSA key.
+
+        Args:
+          registry (dfwinreg.WinRegistry): Windows Registry.
+          boot_key (bytes): boot key.
+
+        Returns:
+          bytes: LSA key or None if not available.
+        """
+        return self._lsa_key
+
+    def _GetNLKey(self, registry, lsa_key):
+        """Retrieves the NL key.
+
+        Args:
+          registry (dfwinreg.WinRegistry): Windows Registry.
+          lsa_key (bytes): LSA key.
+
+        Returns:
+          bytes: NL key or None if not available.
+        """
+        return self._nl_key
+
+
+class TestKeyRecorder(cached_credentials.CachedCredentialsKeyCollector):
+    """Collector that records the LSA key parts used as decryption key.
+
+    Attributes:
+      key_parts (list[bytes]): LSA key parts.
+    """
+
+    def __init__(self):
+        """Initializes a collector."""
+        super().__init__()
+        self.key_parts = []
+
+    def _UnpackLSAKey(self, lsa_key):
+        """Records 7 bytes of the LSA key.
+
+        Args:
+          lsa_key (bytes): LSA key.
+
+        Returns:
+          bytes: Triple DES decryption key.
+        """
+        self.key_parts.append(lsa_key)
+        return super()._UnpackLSAKey(lsa_key)
 
 
 class CachedCredentialsKeyCollectorTest(test_lib.BaseTestCase):
@@ -348,6 +428,117 @@ class CachedCredentialsKeyCollectorTest(test_lib.BaseTestCase):
 
         # TODO:
         # self.assertEqual(len(collector_object.cached_entries), 0)
+
+    def testGetBootKeyWithMissingData(self):
+        """Tests the _GetBootKey function with missing keys or class names."""
+        registries = [
+            test_lib.CreateSystemKeyRegistry(test_lib.CreateRegistryKey("Lsa")),
+            test_lib.CreateSystemKeyRegistry(
+                test_lib.CreateLSAKey(
+                    class_names=(None, "04050607", "08090a0b", "0c0d0e0f")
+                )
+            ),
+            test_lib.CreateRegistry(),
+            test_lib.ErrorRegistry(),
+        ]
+        collector_object = cached_credentials.CachedCredentialsKeyCollector()
+
+        for registry in registries:
+            self.assertIsNone(collector_object._GetBootKey(registry))
+
+    def testGetLSAKeyAndNLKeyWithMissingData(self):
+        """Tests the _GetLSAKey and _GetNLKey functions with missing data."""
+        registries = [
+            test_lib.CreateRegistry(),
+            test_lib.CreateRegistry(
+                (
+                    "HKEY_LOCAL_MACHINE\\Security",
+                    [
+                        (
+                            "\\Policy",
+                            test_lib.CreateRegistryKey("PolSecretEncryptionKey"),
+                        ),
+                        (
+                            "\\Policy\\Secrets\\NL$KM",
+                            test_lib.CreateRegistryKey("CurrVal"),
+                        ),
+                    ],
+                )
+            ),
+        ]
+        collector_object = cached_credentials.CachedCredentialsKeyCollector()
+
+        for registry in registries:
+            self.assertIsNone(collector_object._GetLSAKey(registry, bytes(16)))
+            self.assertIsNone(collector_object._GetNLKey(registry, bytes(16)))
+
+    def testGetNLKeyKeyParts(self):
+        """Tests which parts of the LSA key _GetNLKey uses."""
+        registry = test_lib.CreateRegistry(
+            (
+                "HKEY_LOCAL_MACHINE\\Security",
+                [
+                    (
+                        "\\Policy\\Secrets\\NL$KM",
+                        test_lib.CreateRegistryKey(
+                            "CurrVal",
+                            # 12 bytes of header and 4 encrypted blocks.
+                            values=[test_lib.CreateBinaryValue("", bytes(44))],
+                        ),
+                    )
+                ],
+            )
+        )
+        lsa_key = bytes(range(16))
+        collector_object = TestKeyRecorder()
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            collector_object._GetNLKey(registry, lsa_key)
+
+        self.assertEqual(
+            collector_object.key_parts,
+            [lsa_key[0:7], lsa_key[7:14], lsa_key[2:9], lsa_key[9:16]],
+        )
+
+    def testUnpackLSAKey(self):
+        """Tests the _UnpackLSAKey function."""
+        collector_object = cached_credentials.CachedCredentialsKeyCollector()
+
+        # Every byte of a DES key has odd parity.
+        des_key = collector_object._UnpackLSAKey(bytes(7))
+        self.assertEqual(des_key, b"\x01" * 8)
+
+        des_key = collector_object._UnpackLSAKey(b"\xff" * 7)
+        self.assertEqual(des_key, b"\xfe" * 8)
+
+        des_key = collector_object._UnpackLSAKey(b"\x80" + bytes(5) + b"\x01")
+        self.assertEqual(des_key, b"\x80\x01\x01\x01\x01\x01\x01\x02")
+
+    def testCollectWithGeneratedData(self):
+        """Tests the Collect function decrypts the cached entries."""
+        registry = test_lib.CreateCachedCredentialsRegistry()
+        collector_object = cached_credentials.CachedCredentialsKeyCollector()
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            result = collector_object.Collect(registry)
+
+        self.assertTrue(result)
+        self.assertIn(hexdump.Hexdump(b"cached entry data"), output.getvalue())
+        self.assertIn("NL$1\n", output.getvalue())
+        self.assertNotIn("NL$Control", output.getvalue())
+
+    def testCollectWithMissingKeys(self):
+        """Tests the Collect function with missing keys."""
+        registry = test_lib.CreateCachedCredentialsRegistry()
+
+        for keys in ((None, b"k", b"k"), (b"k", None, b"k"), (b"k", b"k", b"")):
+            collector_object = TestCollectorWithKeys(*keys)
+
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                result = collector_object.Collect(registry)
+
+            self.assertFalse(result, keys)
+            self.assertEqual(output.getvalue(), "")
 
 
 if __name__ == "__main__":

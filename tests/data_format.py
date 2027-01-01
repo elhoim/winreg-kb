@@ -144,8 +144,6 @@ members:
         expected_output = ["Description\t\t\t\t\t\t\t\t: 1\n"]
         self.assertEqual(output_writer.output, expected_output)
 
-    # TODO add tests for _DebugPrintFiletimeValue
-
     def testDebugPrintValue(self):
         """Tests the _DebugPrintValue function."""
         output_writer = test_lib.TestOutputWriter()
@@ -165,9 +163,6 @@ members:
 
         expected_output = ["Text"]
         self.assertEqual(output_writer.output, expected_output)
-
-    # TODO: add tests for _GetDataTypeMap
-    # TODO: add tests for _ReadDefinitionFile
 
     def testReadStructureFromByteStream(self):
         """Tests the _ReadStructureFromByteStream function."""
@@ -205,6 +200,133 @@ members:
                 data_type_map,
                 "point3d",
             )
+
+    def testDebugPrintFiletimeValue(self):
+        """Tests the _DebugPrintFiletimeValue function."""
+        for value, expected_string in (
+            (0, "Not set (0)"),
+            (0x7FFFFFFFFFFFFFFF, "Never (0x7fffffffffffffff)"),
+            (116444736000000000, "1970-01-01 00:00:00.0000000 UTC"),
+        ):
+            output_writer = test_lib.TestOutputWriter()
+            test_format = data_format.BinaryDataFormat(output_writer=output_writer)
+
+            test_format._DebugPrintFiletimeValue("Time", value)
+
+            self.assertEqual(
+                output_writer.output, [f"Time\t\t\t\t\t\t\t\t\t: {expected_string:s}\n"]
+            )
+
+    def testDebugPrintStructureObject(self):
+        """Tests the _DebugPrintStructureObject function."""
+
+        class TestStructure:
+            """Structure object stub."""
+
+            first = 5
+            second = None
+            third = "line1\nline2\n"
+            fourth = "text"
+
+        debug_info = [
+            ("first", "First", "_FormatIntegerAsDecimal"),
+            ("second", "Second", "_FormatIntegerAsDecimal"),
+            ("third", "Third", None),
+            ("third", None, None),
+            ("fourth", "Fourth", "_Bogus"),
+        ]
+        output_writer = test_lib.TestOutputWriter()
+        test_format = data_format.BinaryDataFormat(output_writer=output_writer)
+
+        test_format._DebugPrintStructureObject(TestStructure(), debug_info)
+
+        self.assertEqual(
+            output_writer.output,
+            [
+                "First\t\t\t\t\t\t\t\t\t: 5\n"
+                "Third:\nline1\nline2\n"
+                "line1\nline2\n"
+                "Fourth\t\t\t\t\t\t\t\t\t: text\n"
+                "\n"
+            ],
+        )
+
+    def testFormatDataInHexadecimalWithRepeatedLines(self):
+        """Tests the _FormatDataInHexadecimal function with repeated lines."""
+        test_format = data_format.BinaryDataFormat()
+
+        text = test_format._FormatDataInHexadecimal(bytes(64) + b"A" * 8)
+
+        lines = text.split("\n")
+        self.assertEqual(len(lines), 5)
+        self.assertTrue(lines[0].startswith("0x00000000  00 00"))
+        self.assertEqual(lines[1], "...")
+        self.assertEqual(
+            lines[2],
+            "0x00000040  41 41 41 41 41 41 41 41                           AAAAAAAA",
+        )
+
+        # The last line is written even if it is the same as the one before.
+        lines = test_format._FormatDataInHexadecimal(bytes(48)).split("\n")
+        self.assertEqual(lines[1], "...")
+        self.assertTrue(lines[2].startswith("0x00000020  00 00"))
+
+        # Characters of a string are formatted the same as bytes.
+        self.assertEqual(
+            test_format._FormatDataInHexadecimal("AB"),
+            test_format._FormatDataInHexadecimal(b"AB"),
+        )
+
+    def testFormatIntegers(self):
+        """Tests the integer format functions."""
+        test_format = data_format.BinaryDataFormat()
+
+        self.assertEqual(test_format._FormatIntegerAsDecimal(10), "10")
+        self.assertEqual(test_format._FormatIntegerAsHexadecimal2(10), "0x0a")
+        self.assertEqual(test_format._FormatIntegerAsHexadecimal4(10), "0x000a")
+        self.assertEqual(test_format._FormatIntegerAsHexadecimal8(10), "0x0000000a")
+        self.assertEqual(test_format._FormatIntegerAsFiletime(0), "Not set (0)")
+        self.assertEqual(
+            test_format._FormatIntegerAsFiletime(0x7FFFFFFFFFFFFFFF),
+            "Never (0x7fffffffffffffff)",
+        )
+        self.assertEqual(
+            test_format._FormatIntegerAsFiletime(116444736000000000),
+            "1970-01-01 00:00:00.0000000 UTC",
+        )
+
+    def testGetDataTypeMap(self):
+        """Tests the _GetDataTypeMap function."""
+        test_format = data_format.BinaryDataFormat()
+        test_format._fabric = self._DATA_TYPE_FABRIC
+
+        data_type_map = test_format._GetDataTypeMap("point3d")
+
+        self.assertIsNotNone(data_type_map)
+        self.assertIs(test_format._GetDataTypeMap("point3d"), data_type_map)
+
+    def testReadDefinitionFile(self):
+        """Tests the _ReadDefinitionFile function."""
+        test_format = data_format.BinaryDataFormat()
+
+        self.assertIsNone(test_format._ReadDefinitionFile(None))
+
+        fabric = test_format._ReadDefinitionFile("mru.yaml")
+        self.assertIsNotNone(fabric.CreateDataTypeMap("utf16le_string"))
+
+    def testFormatFiletimeWithoutDateTimeString(self):
+        """Tests the FILETIME functions without a date and time string."""
+        output_writer = test_lib.TestOutputWriter()
+        test_format = data_format.BinaryDataFormat(output_writer=output_writer)
+
+        with test_lib.ReplaceAttribute(
+            data_format, "dfdatetime_filetime", test_lib.TestDateTimeModule
+        ):
+            test_format._DebugPrintFiletimeValue("Time", 0x1234)
+            date_time_string = test_format._FormatIntegerAsFiletime(0x1234)
+
+        self.assertEqual(date_time_string, "0x00001234")
+        self.assertEqual(output_writer.output, ["Time\t\t\t\t\t\t\t\t\t: 0x00001234\n"])
 
 
 if __name__ == "__main__":

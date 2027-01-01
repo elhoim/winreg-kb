@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Tests for the Microsoft Internet Explorer (MSIE) zone collector."""
 
+import contextlib
+import io
 import unittest
 
 from dfwinreg import regf as dfwinreg_regf
@@ -49,6 +51,68 @@ class MSIEZoneInformationCollectorTest(shared_test_lib.BaseTestCase):
 
         test_results = list(collector_object.Collect(registry))
         self.assertEqual(len(test_results), 0)
+
+    def testCollectWithFakeRegistry(self):
+        """Tests the Collect function on a fake Registry."""
+        lockdown_key = shared_test_lib.CreateRegistryKey(
+            "FEATURE_LOCALMACHINE_LOCKDOWN",
+            values=[shared_test_lib.CreateIntegerValue("iexplore.exe", 1)],
+        )
+        zone_key = shared_test_lib.CreateRegistryKey(
+            "1",
+            values=[
+                # The default value of a Windows Registry key has no name.
+                shared_test_lib.CreateStringValue(None, "default"),
+                shared_test_lib.CreateStringValue("Description", "description"),
+                shared_test_lib.CreateStringValue("DisplayName", "Intranet"),
+                shared_test_lib.CreateStringValue("PMDisplayName", "Protected"),
+                shared_test_lib.CreateStringValue("Icon", "icon"),
+                shared_test_lib.CreateIntegerValue("1001", 3),
+                shared_test_lib.CreateIntegerValue("Flags", 1),
+            ],
+        )
+        lockdown_path = "\\Software\\Microsoft\\Internet Explorer\\Main\\FeatureControl"
+        zones_path = (
+            "\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Zones"
+        )
+        registry = shared_test_lib.CreateRegistry(
+            (
+                "HKEY_CURRENT_USER",
+                [(lockdown_path, lockdown_key), (zones_path, zone_key)],
+            ),
+        )
+        collector_object = msie_zone_info.MSIEZoneInformationCollector(debug=True)
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            results = list(collector_object.Collect(registry))
+
+        self.assertEqual(
+            output.getvalue(), "Local Machine lockdown for iexplore.exe: True\n\n"
+        )
+        self.assertEqual(
+            [
+                (item.zone, item.zone_name, item.control, item.control_value)
+                for item in results
+            ],
+            [
+                ("1", "Intranet", "Icon", None),
+                ("1", "Intranet", "1001", 3),
+                ("1", "Intranet", "Flags", None),
+            ],
+        )
+
+    def testCollectZoneInformationFromLockdownKey(self):
+        """Tests the _CollectZoneInformationFromLockdownKey function."""
+        # pylint: disable=protected-access
+        registry_key = shared_test_lib.CreateRegistryKey("lockdown")
+        collector_object = msie_zone_info.MSIEZoneInformationCollector(debug=True)
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            collector_object._CollectZoneInformationFromLockdownKey(registry_key)
+
+        self.assertEqual(
+            output.getvalue(), "Local Machine lockdown for iexplore.exe: False\n\n"
+        )
 
 
 if __name__ == "__main__":

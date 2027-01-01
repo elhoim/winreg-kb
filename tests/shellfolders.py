@@ -97,6 +97,61 @@ class ShellFoldersCollectorTest(shared_test_lib.BaseTestCase):
         test_results = list(collector_object.Collect(registry))
         self.assertEqual(len(test_results), 0)
 
+    def testCollectWithNameVariants(self):
+        """Tests the Collect function with different kinds of names."""
+        class_identifier_keys = []
+        for identifier, data in (
+            ("{1}", "CLSID_Test\0".encode("utf-16-le")),
+            # A name that is an ASCII string.
+            ("{2}", b"abc"),
+            # A name that is not defined in the codepage.
+            ("{3}", b"\x81\x81\x81"),
+            ("{4}", None),
+        ):
+            values = []
+            if data is not None:
+                values.append(shared_test_lib.CreateBinaryValue("", data))
+            if identifier == "{1}":
+                values.append(
+                    shared_test_lib.CreateBinaryValue(
+                        "LocalizedString", "Localized\0".encode("utf-16-le")
+                    )
+                )
+
+            class_identifier_keys.append(
+                shared_test_lib.CreateRegistryKey(
+                    identifier,
+                    subkeys=[shared_test_lib.CreateRegistryKey("ShellFolder")],
+                    values=values,
+                )
+            )
+
+        # A class identifier that is not a shell folder.
+        class_identifier_keys.append(shared_test_lib.CreateRegistryKey("{5}"))
+
+        registry = shared_test_lib.CreateRegistry(
+            (
+                "HKEY_LOCAL_MACHINE\\Software",
+                [("\\Classes\\CLSID", key) for key in class_identifier_keys],
+            )
+        )
+        collector_object = shellfolders.ShellFoldersCollector()
+
+        results = list(collector_object.Collect(registry))
+
+        self.assertEqual(
+            [
+                (item.identifier, item.class_name, item.name, item.localized_string)
+                for item in results
+            ],
+            [
+                ("{1}", "CLSID_Test", None, "Localized"),
+                ("{2}", None, "abc", None),
+                ("{3}", None, None, None),
+                ("{4}", None, None, None),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
